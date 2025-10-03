@@ -34,11 +34,10 @@
 #include "picoquic_sample.h"
 #include "picoquic_packet_loop.h"
 #include <picoquic_internal.h>
-#include "picoquic_bbr.h"
+// #include "picoquic_bbr.h"
 
-#define CHUNK_SIZE 10000 
 
-int interations = 1200;
+int iterations = 1200;
 std::string backgroundDirectory = "bg/";
 std::string foregroundDirectory = "fg/";
 
@@ -718,7 +717,8 @@ public:
         : primaryQueue(primaryQueue), helperQueue(helperQueue), iterations(iterations), fgDetector(fgDetector),
           tiles(tiles), scheduler(scheduler), isLive(isLive) {
          
-        qps=readQPFile("QP_bus_badminton.txt");
+        // qps=readQPFile("QP_bus_badminton.txt");
+        qps=readQPFile("QP_bus_Video2.txt");
 
         // std::cout << "Contents of qps:" << std::endl;
         // for (const auto& qp : qps) {
@@ -1041,6 +1041,7 @@ class SendingClass  {
 
     int main() {
         // Default parameters
+        FGDetectionType fgDetectionType; 
         int timestampSendingInterval = 400;
         int RTTTimeout = 800;
         int primaryPort = 6002;
@@ -1049,9 +1050,12 @@ class SendingClass  {
         int rttChannelPortSecondary = 8002;
         int controlChannelHandlerPortPrimary = 8003;
         int controlChannelHandlerPortHelper = 8004;
+        int saliencyDetectorProcessConnectionPort = 9002;
+        string device = "cuda"; 
         int hmEstimateWindow = 5;
         float minConfidenceForForegroundDetection = 0.5F;
         bool liveExperiment = false;
+        string detectionType = fgDetectionType.saliency; //"face" or "saliency"
 
         try {
         int result = std::system("bash clean.sh");
@@ -1068,13 +1072,23 @@ class SendingClass  {
 
         Estimates estimatesForPrimaryPath;
         Estimates estimatesForSecondaryPath;
-        //ExecutorService pool; // Implement ExecutorService for C++
+       
 
         //////////////////////////// FG Detection ////////////////////////////////
+        if (detectionType == fgDetectionType.saliency) {
+        // Launch saliency detector thread
+            std::thread saliencyDetector([&]() {
+                SaliencyDetector detector(saliencyDetectorProcessConnectionPort, device);
+                detector.run(); // assuming your SaliencyDetector has a run() method
+            });
+            saliencyDetector.detach();
+            this_thread::sleep_for(4000ms);
+        }
+
         TileDims tileDims;
         TilesOfFGAndBG tiles;
 
-        ForegroundDetection fgDetector(tileDims, tiles, minConfidenceForForegroundDetection);
+        ForegroundDetection fgDetector(tileDims, tiles, minConfidenceForForegroundDetection, detectionType, saliencyDetectorProcessConnectionPort);
         //int arr= tileDims.getTileForFGDetectionHashMap().at("1280x720").at(1)[1];
         //std::cout <<"This is the array " <<arr<<endl;
 
@@ -1091,51 +1105,47 @@ class SendingClass  {
         
         ////////////////////////// Control Channels ////////////////////////////
         
-        std::cout << "Starting Control Channels" << std::endl;
-        RTTHandler rttHandlerPrimary(rttChannelPortPrimary, RTTTimeout, 0, timestampSendingInterval, hmEstimateWindow, estimatesForPrimaryPath);
-        RTTHandler rttHandlerHelper(rttChannelPortSecondary, RTTTimeout, 1, timestampSendingInterval, hmEstimateWindow, estimatesForSecondaryPath);
+    //     std::cout << "Starting Control Channels" << std::endl;
+    //     RTTHandler rttHandlerPrimary(rttChannelPortPrimary, RTTTimeout, 0, timestampSendingInterval, hmEstimateWindow, estimatesForPrimaryPath);
+    //     RTTHandler rttHandlerHelper(rttChannelPortSecondary, RTTTimeout, 1, timestampSendingInterval, hmEstimateWindow, estimatesForSecondaryPath);
 
-        std::thread rttPrimaryThread(&RTTHandler::run, &rttHandlerPrimary);
-    //    this_thread::sleep_for(1000ms);
-        std::thread rttHelperThread(&RTTHandler::run, &rttHandlerHelper);
+    //     std::thread rttPrimaryThread(&RTTHandler::run, &rttHandlerPrimary);
+    // //    this_thread::sleep_for(1000ms);
+    //     std::thread rttHelperThread(&RTTHandler::run, &rttHandlerHelper);
        
           
-        ControlChannelHandler controlChannelHandlerPrimary(controlChannelHandlerPortPrimary, 0, hmEstimateWindow, estimatesForPrimaryPath);
-        // this_thread::sleep_for(1000ms);
-        ControlChannelHandler controlChannelHandlerHelper(controlChannelHandlerPortHelper, 1, hmEstimateWindow, estimatesForSecondaryPath);
+    //     ControlChannelHandler controlChannelHandlerPrimary(controlChannelHandlerPortPrimary, 0, hmEstimateWindow, estimatesForPrimaryPath);
+    //     // this_thread::sleep_for(1000ms);
+    //     ControlChannelHandler controlChannelHandlerHelper(controlChannelHandlerPortHelper, 1, hmEstimateWindow, estimatesForSecondaryPath);
  
 
-        std::thread controlChannelPrimaryThread(&ControlChannelHandler::run, &controlChannelHandlerPrimary);
-        std::thread controlChannelHelperThread(&ControlChannelHandler::run, &controlChannelHandlerHelper);
-        ////////////////////////// Videos Channels /////////////////////////////
-        std::cout << "Starting Video Channels"<<std::endl;
+    //     std::thread controlChannelPrimaryThread(&ControlChannelHandler::run, &controlChannelHandlerPrimary);
+    //     std::thread controlChannelHelperThread(&ControlChannelHandler::run, &controlChannelHandlerHelper);
+    //     ////////////////////////// Videos Channels /////////////////////////////
+    //     std::cout << "Starting Video Channels"<<std::endl;
 
-        SendingClass FGSender(primaryQueue, foregroundDirectory, 0, primaryPort);
-        std::thread FGSenderThread(&SendingClass::run, &FGSender);
-        this_thread::sleep_for(5000ms);
-        SendingClass BGSender(helperQueue, backgroundDirectory, 1, secondaryPort);
-        std::thread BGSenderThread(&SendingClass::run, &BGSender);
+    //     SendingClass FGSender(primaryQueue, foregroundDirectory, 0, primaryPort);
+    //     std::thread FGSenderThread(&SendingClass::run, &FGSender);
+    //     this_thread::sleep_for(5000ms);
+    //     SendingClass BGSender(helperQueue, backgroundDirectory, 1, secondaryPort);
+    //     std::thread BGSenderThread(&SendingClass::run, &BGSender);
       
 
 
 
-        ScreenCapture sc(primaryQueue, helperQueue, interations, fgDetector, tiles, scheduler, liveExperiment);
-        this_thread::sleep_for(7000ms);
+        ScreenCapture sc(primaryQueue, helperQueue, iterations, fgDetector, tiles, scheduler, liveExperiment);
+        // this_thread::sleep_for(7000ms);
         std::thread screenCaptureThread(&ScreenCapture::run, &sc);
         
+        screenCaptureThread.join();
         
-        
-       
-        
-        // screenCaptureThread.join();
-        
-        FGSenderThread.join();
-        BGSenderThread.join();
+        // FGSenderThread.join();
+        // BGSenderThread.join();
 
-        rttPrimaryThread.join();
-        rttHelperThread.join();
-        controlChannelHelperThread.join();
-        controlChannelPrimaryThread.join();
+        // rttPrimaryThread.join();
+        // rttHelperThread.join();
+        // controlChannelHelperThread.join();
+        // controlChannelPrimaryThread.join();
 
 
         }
