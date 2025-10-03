@@ -1,109 +1,291 @@
+// ForegroundDetection.cpp
+// C++17 translation of the Java ForegroundDetection example.
+// Requires OpenCV (core, imgproc, highgui, dnn) and X11 for screen capture on Linux.
+//
+// Build (example, Linux):
+// g++ -std=c++17 ForegroundDetection.cpp -c `pkg-config --cflags --libs opencv4` -lX11 -pthread
+//
+// Notes:
+// - Set modelFile and weightsFile paths appropriately.
+// - Provide real TileDims data (see TileDims::getTileForFGDetectionHashMap()).
+
 #include <opencv2/opencv.hpp>
 #include <opencv2/dnn.hpp>
-#include <opencv2/highgui.hpp>
-#include <opencv2/imgproc.hpp>
-#include <opencv2/core.hpp>
 
 #include <iostream>
 #include <string>
-#include <set>
 #include <vector>
-#include <sstream>
-#include <iomanip>
+#include <unordered_map>
+#include <array>
+#include <set>
+#include <mutex>
 #include <thread>
+#include <atomic>
+#include <sstream>
+#include <algorithm>
+#include <stdexcept>
+#include <cstring>
+#include <chrono>
 #include "TileDims.h"
+
+// Networking headers (POSIX)
+#include <sys/socket.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+
+// X11 for screen capture (Linux only)
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 
 using namespace cv;
+using namespace cv::dnn;
 using namespace std;
 
+// ---------- Simple holders that mirror original Java classes ----------
+
+struct ReturnTypeHolder {
+    int screenWidth = 0;
+    int screenHeight = 0;
+};
 
 class TilesOfFGAndBG {
 public:
-    std::string fgTiles;
-    std::string bgTiles;
+    std::mutex m;
+    std::string fgTiles = "";
+    std::string bgTiles = "";
 
     std::string getFGTiles() {
-       // cout << "Returned FG Tiles " << this->fgTiles <<endl;
-        return this->fgTiles;
+        std::lock_guard<std::mutex> lg(m);
+        return fgTiles;
     }
-
     std::string getBGTiles() {
-        //cout << "Returned BG Tiles " << this->bgTiles <<endl;
-        return this->bgTiles;
+        std::lock_guard<std::mutex> lg(m);
+        return bgTiles;
     }
-
-    void setFGTiles(const std::string& tiles) {
-        this->fgTiles += tiles;
-        //cout << "The FG Tiles were set to " << this->fgTiles <<endl;
+    void setFGTiles(const std::string &tiles) {
+        std::lock_guard<std::mutex> lg(m);
+        fgTiles += tiles;
     }
-
-    void setBGTiles(const std::string& tiles) {
-        this->bgTiles += tiles;
-        //cout << "The BG Tiles were set to " << this->bgTiles <<endl;
+    void setBGTiles(const std::string &tiles) {
+        std::lock_guard<std::mutex> lg(m);
+        bgTiles += tiles;
     }
-
     void reset() {
-        this->fgTiles = "";
-        this->bgTiles = "";
+        std::lock_guard<std::mutex> lg(m);
+        fgTiles.clear();
+        bgTiles.clear();
     }
 };
 
+struct FGDetectionType {
+    std::string face = "face";
+    std::string saliency = "saliency";
+};
+
+
+////--------- Saliency class-------------------////
+class SaliencyDetector {
+private:
+    int connPort;
+    std::string device;
+
+public:
+    SaliencyDetector(int port, const std::string& device)
+        : connPort(port), device(device) {}
+
+    void run() {
+        // Build command string
+        std::string command = "python3 EDN/saliencyDetector.py " 
+                            + std::to_string(connPort) + " " + device;
+
+        std::cout << "Running: " << command << std::endl;
+
+        // Open pipe to process
+        FILE* pipe = popen(command.c_str(), "r");
+        if (!pipe) {
+            throw std::runtime_error("Failed to start saliency detector process");
+        }
+
+        try {
+            char buffer[256];
+            while (fgets(buffer, sizeof(buffer), pipe) != nullptr) {
+                std::cout << buffer; // print process output line by line
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "Exception in saliency: " << e.what() << std::endl;
+        }
+
+        // Clean up
+        pclose(pipe);
+    }
+};
+// ---------- ForegroundDetection class ----------
 
 class ForegroundDetection {
-private:
-    std::string modelFile = "deploy.prototxt";
-    std::string weightsFile = "res10_300x300_ssd_iter_140000.caffemodel";
+public:
+    std::string modelFile = "model/deploy.prototxt";
+    std::string weightsFile = "model/res10_300x300_ssd_iter_140000.caffemodel";
 
-    cv::dnn::Net model;
+    FGDetectionType fgDetectionType;
+    Net model;
     TileDims tiles;
     TilesOfFGAndBG& tilesString;
     float minConfidence;
+    std::string detectionType;
+    int saliencyDetectorConnectionPort;
+    int saliencySocket = -1;
+    ReturnTypeHolder returnTypeHolder;
 
-public:
-    ForegroundDetection(TileDims tileDims, TilesOfFGAndBG& tiles, float minConfidence)
-        : tiles(tileDims), tilesString(tiles), minConfidence(minConfidence) {
-        try {
-            model = cv::dnn::readNetFromCaffe(modelFile, weightsFile);
-            std::cout << "Model loaded successfully" << std::endl;
-        } catch (const cv::Exception& e) {
-            std::cerr << "Error loading model: " << e.what() << std::endl;
-            throw;
+    ForegroundDetection(TileDims tileDims, TilesOfFGAndBG& tilesOut, float minConf, const std::string &detType, int saliencyPort) :
+            tiles(tileDims), tilesString(tilesOut), minConfidence(minConf), detectionType(detType), saliencyDetectorConnectionPort(saliencyPort)
+    {
+        model = readNetFromCaffe(modelFile, weightsFile);
+        if (model.empty()) {
+            cerr << "Failed to load DNN model. Check modelFile/weightsFile paths.\n";
+            throw runtime_error("Failed to load DNN model");
         }
+
+        if (detectionType == fgDetectionType.saliency) {
+            saliencySocket = connectToPythonCodeForSaliencyDetection(saliencyDetectorConnectionPort);
+        }
+    }
+
+    ~ForegroundDetection() {
+        if (saliencySocket != -1) {
+            close(saliencySocket);
+        }
+    }
+
+    int connectToPythonCodeForSaliencyDetection(int port) {
+        const char* serverIP = "127.0.0.1";
+        int sock = socket(AF_INET, SOCK_STREAM, 0);
+        if (sock < 0) {
+            perror("socket");
+            throw runtime_error("Failed to create socket");
+        }
+        sockaddr_in serv_addr;
+        memset(&serv_addr, 0, sizeof(serv_addr));
+        serv_addr.sin_family = AF_INET;
+        serv_addr.sin_port = htons(port);
+        if (inet_pton(AF_INET, serverIP, &serv_addr.sin_addr) <= 0) {
+            close(sock);
+            throw runtime_error("Invalid address / Address not supported");
+        }
+        if (connect(sock, (struct sockaddr*)&serv_addr, sizeof(serv_addr)) < 0) {
+            close(sock);
+            perror("connect");
+            throw runtime_error("Connection to Python saliency server failed");
+        }
+        cout << "Connected To Server: " << serverIP << " on port: " << port << " for saliency detection.\n";
+        return sock;
+    }
+
+    void closeConnectionWithPythonCodeForSaliencyDetection(int socketfd) {
+        if (socketfd != -1) {
+            shutdown(socketfd, SHUT_RDWR);
+            close(socketfd);
+        }
+    }
+
+    std::string detectSalientObjects(int socketfd) {
+        const char *message = "GET";
+        ssize_t sent = send(socketfd, message, strlen(message), 0);
+        if (sent < 0) {
+            perror("send");
+            throw runtime_error("Failed to send GET to saliency server");
+        }
+        char buffer[4096];
+        ssize_t bytesRead = recv(socketfd, buffer, sizeof(buffer)-1, 0);
+        if (bytesRead < 0) {
+            perror("recv");
+            throw runtime_error("Failed to read from saliency server");
+        } else if (bytesRead == 0) {
+            return std::string("-1");
+        }
+        buffer[bytesRead] = '\0';
+        return std::string(buffer);
+    }
+
+    Mat convertToMatFromString(const std::string &input) {
+        vector<string> parts;
+        string s = input;
+        while (!s.empty() && (s.back() == ';' || s.back() == '\n' || s.back() == '\r')) s.pop_back();
+        stringstream ss(s);
+        string token;
+        while (getline(ss, token, ';')) {
+            if (!token.empty()) parts.push_back(token);
+        }
+        if (parts.size() < 3) return Mat();
+
+        try {
+            int sw = stoi(parts[parts.size()-2]);
+            int sh = stoi(parts[parts.size()-1]);
+            returnTypeHolder.screenWidth = sw;
+            returnTypeHolder.screenHeight = sh;
+        } catch (...) {
+            throw runtime_error("Failed to parse screen width/height from saliency output");
+        }
+
+        size_t bboxCount = parts.size() - 2;
+        Mat mat((int)bboxCount, 4, CV_32S);
+        for (size_t i = 0; i < bboxCount; ++i) {
+            const string &p = parts[i];
+            vector<int> nums;
+            stringstream ss(p);
+            string tok;
+            while (getline(ss, tok, ',')) nums.push_back(stoi(tok));
+            if (nums.size() < 4) throw runtime_error("BBox parse error");
+            mat.at<int>((int)i, 0) = nums[0];
+            mat.at<int>((int)i, 1) = nums[1];
+            mat.at<int>((int)i, 2) = nums[2];
+            mat.at<int>((int)i, 3) = nums[3];
+        }
+        return mat;
     }
 
     std::vector<int> getTile(double x, double y, double w, double h) {
-        auto tilehashmap = tiles.getTileForFGDetectionHashMap().at("1280x720");
+        // Equivalent to: HashMap<Integer, int[]> tilehashmap = tiles.getTileForFGDetectionHashMap().get("1280x720");
+        auto tileMap = tiles.getTileForFGDetectionHashMap().at("1280x720");
+
         std::vector<int> tilesWithFaces;
 
         for (int d = 2; d < 17; d++) {
-            if (x < tilehashmap[d - 2][0] && y < tilehashmap[d - 2][1] && y > (tilehashmap[d - 2][1] - tilehashmap[d - 2][3]) &&
-                x > (tilehashmap[d - 2][0] - tilehashmap[d - 2][2]) && tilehashmap[d - 2][4] == 0) {
+            auto& vals = tileMap.at(d - 2); // int[] in Java -> std::vector<int> in C++
+            int tx = vals[0]; // tile x
+            int ty = vals[1]; // tile y
+            int tw = vals[2]; // tile width
+            int th = vals[3]; // tile height
+            int flag = vals[4];
+
+            // Top-left corner inside tile
+            if (x < tx && y < ty && y > (ty - th) && x > (tx - tw) && flag == 0) {
                 tilesWithFaces.push_back(d - 2);
             }
 
-            bool b = (tilehashmap[d - 2][1] > y) && ((tilehashmap[d - 2][1] - tilehashmap[d - 2][3]) < (y + h)) && (((d - 5) % 4) != 0);
-            if ((tilehashmap[d - 2][0] < (x + w) && tilehashmap[d - 2][0] > x) && b) {
+            // Right overlap condition
+            bool b = (ty > y) && ((ty - th) < (y + h)) && (((d - 5) % 4) != 0);
+            if ((tx < (x + w) && tx > x) && b) {
                 tilesWithFaces.push_back((d - 2) + 4);
             }
-            if ((tilehashmap[d - 2][1] < (y + h)) && (tilehashmap[d - 2][1] > y) && (tilehashmap[d - 2][0] > x) &&
-                ((tilehashmap[d - 2][0] - tilehashmap[d - 2][2]) < (x + w)) && (d < 14)) {
+
+            // Bottom overlap condition
+            if ((ty < (y + h)) && (ty > y) && (tx > x) && ((tx - tw) < (x + w)) && (d < 14)) {
                 tilesWithFaces.push_back((d - 2) + 4);
             }
         }
+
         return tilesWithFaces;
     }
-    std::set<int> tilesWithFaces(cv::Mat& detections, int screenWidth, int screenHeight) {
-        std::set<int> tilesWithFaces;
-        int numOfFaces = detections.size[2];
-        
-        // Reshape detections to 2D: rows = numOfFaces, cols = 7 (since we have 7 elements per detection)
-        cv::Mat reshapedDetections = detections.reshape(1, detections.total() / 7);
 
-        //std::cout << "Number of faces detected: " << numOfFaces << std::endl;
-
-        for (int face = 0; face < numOfFaces; face++) {
+    set<int> tilesWithFaces(const Mat &detections, int screenWidth, int screenHeight) {
+        set<int> tilesWithFaces;
+         
+        if (detectionType == fgDetectionType.face) {
+            cv::Mat reshapedDetections = detections.reshape(1, detections.total() / 7);
+            if (detections.dims != 4) return tilesWithFaces;
+            int numOfFaces = detections.size[2];
+            
+            for (int face = 0; face < numOfFaces; face++) {
             float conf = reshapedDetections.at<float>(face, 2);
             //std::cout << "Face " << face << " confidence: " << conf << std::endl;
             if (conf > minConfidence) {
@@ -116,75 +298,104 @@ public:
                 tilesWithFaces.insert(tiles.begin(), tiles.end());
             }
         }
+        } else if (detectionType == fgDetectionType.saliency) {
+            if (detections.empty()) return tilesWithFaces;
+            for (int r = 0; r < detections.rows; ++r) {
+                double det_x = detections.at<int>(r, 0);
+                double det_y = detections.at<int>(r, 1);
+                double det_x2 = detections.at<int>(r, 2);
+                double det_y2 = detections.at<int>(r, 3);
+                double det_w = det_x2 - det_x;
+                double det_h = det_y2 - det_y;
+                auto v = getTile(det_x, det_y, det_w, det_h);
+                tilesWithFaces.insert(v.begin(), v.end());
+            }
+        }
         return tilesWithFaces;
     }
 
-    cv::Mat inferFromImage(cv::Mat& image) {
-        // Create a blob from the input image
-        cv::Mat blob = cv::dnn::blobFromImage(image, 1.0, cv::Size(600, 600), cv::Scalar(104.0, 177.0, 123.0));
-        //std::cout << "Blob created from image" << std::endl;
-        // Set the blob as the input to the model
+    Mat inferFromImage(const Mat &image) {
+        Mat blob = blobFromImage(image, 1.0, Size(600,600), Scalar(104.0, 177.0, 123.0), false, false);
         model.setInput(blob);
-        // Run the forward pass to get the detections
-        cv::Mat detections = model.forward();
-       // std::cout << "Forward pass completed" << std::endl;
-
-        // Print debug message to check number of detections
-        //std::cout << "Number of detections: " << detections.size[2] << std::endl;
-        return detections;
+        return model.forward();
     }
 
-    cv::Mat captureScreen() {
-        Display* display = XOpenDisplay(nullptr);
-        Window root = DefaultRootWindow(display);
-        XWindowAttributes attributes = {0};
-        XGetWindowAttributes(display, root, &attributes);
-
-        int width = attributes.width;
-        int height = attributes.height;
-        //cout << "Width is " << width << endl;
-        //cout << "Height is " << height << endl;
-
-        XImage* img = XGetImage(display, root, 0, 0, width, height, AllPlanes, ZPixmap);
-
-        cv::Mat mat(height, width, CV_8UC4, img->data);  // Using CV_8UC4 to ensure correct interpretation
-
-        cv::Mat matConverted;
-        cv::cvtColor(mat, matConverted, cv::COLOR_RGBA2RGB);  // Convert RGBA to RGB
-
+    Mat captureScreen() {
+        Display* disp = XOpenDisplay(nullptr);
+        if (!disp) throw runtime_error("Cannot open X display");
+        Window root = DefaultRootWindow(disp);
+        XWindowAttributes gwa;
+        XGetWindowAttributes(disp, root, &gwa);
+        int width = gwa.width;
+        int height = gwa.height;
+        XImage* img = XGetImage(disp, root, 0, 0, width, height, AllPlanes, ZPixmap);
+        if (!img) {
+            XCloseDisplay(disp);
+            throw runtime_error("Failed to get XImage");
+        }
+        Mat mat(height, width, CV_8UC4);
+        memcpy(mat.data, img->data, width * height * 4);
+        Mat matBGR;
+        cvtColor(mat, matBGR, COLOR_BGRA2BGR);
         XDestroyImage(img);
-        XCloseDisplay(display);
-        cv::imwrite("output.png", matConverted);
-
-        //std::cout << "Screen captured successfully" << std::endl;
-        return matConverted;
-}
+        XCloseDisplay(disp);
+        return matBGR;
+    }
 
     void infer() {
         tilesString.reset();
-        cv::Mat screenCapture = captureScreen();
-        cv::Mat faces = inferFromImage(screenCapture);
-        auto foregroundTiles = tilesWithFaces(faces, screenCapture.cols, screenCapture.rows);
-        //  cout<<"The foreground tiles are "<<endl;
-        // for(auto it: foregroundTiles)
-        //    cout<< it<<","<<endl;
+        set<int> foregroundTiles;
+        Mat screenCapture;
+        Mat faces;
+
+        if (detectionType == fgDetectionType.face) {
+            screenCapture = captureScreen();
+            faces = inferFromImage(screenCapture);
+            foregroundTiles = tilesWithFaces(faces, screenCapture.cols, screenCapture.rows);
+        } else if (detectionType == fgDetectionType.saliency) {
+            int ww = returnTypeHolder.screenWidth;
+            int hh = returnTypeHolder.screenHeight;
+            string detectedSalientObjectsString = "-1";
+            try {
+                detectedSalientObjectsString = detectSalientObjects(saliencySocket);
+            } catch (const exception &e) {
+                cerr << "Saliency detection error: " << e.what() << '\n';
+                detectedSalientObjectsString = "-1";
+            }
+            if (detectedSalientObjectsString != "-1") {
+                Mat m = convertToMatFromString(detectedSalientObjectsString);
+                if (returnTypeHolder.screenWidth != 0) ww = returnTypeHolder.screenWidth;
+                if (returnTypeHolder.screenHeight != 0) hh = returnTypeHolder.screenHeight;
+                faces = m;
+                foregroundTiles = tilesWithFaces(faces, ww, hh);
+            }
+        } else {
+            throw invalid_argument(detectionType + " is invalid argument.");
+        }
 
         if (foregroundTiles.empty()) {
             tilesString.setFGTiles("01,02,03,04,05,06,07,08,");
             tilesString.setBGTiles("09,10,11,12,13,14,15,");
-            //cout << "The foreground tiles were empty " << endl;
+        } else if (foregroundTiles.size() == 15) {
+            tilesString.setFGTiles("01,02,03,04,05,06,07,08,09,10,11,12,13,14,");
+            tilesString.setBGTiles("15,");
         } else {
-            std::set<int> tilesForBody;
-            for (int i = 1; i < 16; i++) {
+            set<int> tilesForBody;
+            for (int i = 1; i < 16; ++i) {
                 if (foregroundTiles.count(i) && !tilesForBody.count(i)) {
-                    tilesString.setFGTiles(formatTileIndex(i) + ",");
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "%02d", i);
+                    tilesString.setFGTiles(string(buf) + ",");
                     if ((i + 4) < 16) {
-                        tilesString.setFGTiles(formatTileIndex(i + 4) + ",");
+                        snprintf(buf, sizeof(buf), "%02d", i + 4);
+                        tilesString.setFGTiles(string(buf) + ",");
                         tilesForBody.insert(i + 4);
                     }
                 } else {
                     if (!tilesForBody.count(i)) {
-                        tilesString.setBGTiles(formatTileIndex(i) + ",");
+                        char buf[8];
+                        snprintf(buf, sizeof(buf), "%02d", i);
+                        tilesString.setBGTiles(string(buf) + ",");
                     }
                 }
             }
@@ -193,236 +404,18 @@ public:
 
     void run() {
         try {
-            auto start = std::chrono::high_resolution_clock::now();
+            auto start = chrono::high_resolution_clock::now();
             infer();
-            auto end = std::chrono::high_resolution_clock::now();
-            std::chrono::duration<double> elapsed = end - start;
-            //std::cout << "[FG Detection Time] " << elapsed.count() << " seconds" << std::endl;
-        } catch (const std::exception& e) {
-            std::cerr << "Exception: " << e.what() << std::endl;
+            auto end = chrono::high_resolution_clock::now();
+            chrono::duration<double, std::milli> ms = end - start;
+            cout << "[FG Detection Time] " << ms.count() << " ms\n";
+        } catch (const exception &e) {
+            cerr << "Exception in ForegroundDetection::run: " << e.what() << '\n';
+            if (saliencySocket != -1) {
+                closeConnectionWithPythonCodeForSaliencyDetection(saliencySocket);
+                saliencySocket = -1;
+            }
+            throw;
         }
     }
-
-    std::string formatTileIndex(int index) {
-        std::ostringstream oss;
-        oss << std::setw(2) << std::setfill('0') << index;
-        return oss.str();
-    }
 };
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-// #include <opencv2/core.hpp>
-// #include <opencv2/highgui.hpp>
-// #include <opencv2/imgproc.hpp>
-// #include <opencv2/dnn.hpp>
-// #include <iostream>
-// #include <vector>
-// #include <unordered_set>
-// #include <string>
-// #include <unordered_map>
-// #include "TileDims.h"
-// #include <opencv2/core/mat.hpp>
-// #include <opencv2/core/types.hpp>
-// #include <X11/Xlib.h>
-// #include <X11/Xutil.h>
-// #include <cstdint>
-// #include <vector>
-
-
-// using namespace cv;
-// using namespace std;
-
-// class TilesOfFGAndBG {
-// public:
-//     string fgTiles = "";
-//     string bgTiles = "";
-
-//     string getFGTiles() {
-//         return fgTiles;
-//     }
-
-//     string getBGTiles() {
-//         return bgTiles;
-//     }
-
-//     void setFGTiles(string tiles) {
-//         fgTiles += tiles;
-//     }
-
-//     void setBGTiles(string tiles) {
-//         bgTiles += tiles;
-//     }
-
-//     void reset() {
-//         fgTiles = "";
-//         bgTiles = "";
-//     }
-// };
-
-// class ForegroundDetection {
-// private:
-//     string modelFile = "/home/nrl/Desktop/Aruba/Code/Server/deploy.prototxt";
-//     string weightsFile = "/home/nrl/Desktop/Aruba/Code/Server/res10_300x300_ssd_iter_140000.caffemodel";
-//     cv::dnn::Net model;
-//     TileDims tiles;
-//     TilesOfFGAndBG tilesString;
-//     float minConfidence;
-
-// public:
-//      ForegroundDetection(TileDims tileDims, TilesOfFGAndBG tiles, float minConfidence) :
-//     tiles(tileDims),
-//     tilesString(tiles),
-//     minConfidence(minConfidence)
-//         {
-//     try {
-//         model = cv::dnn::readNetFromCaffe(modelFile, weightsFile);
-//         std::cout << "ForegroundDetection Constructor" << std::endl;
-//     } catch (const cv::Exception& e) {
-//         std::cerr << "Exception caught in ForegroundDetection constructor: " << e.msg << std::endl;
-//         // Handle the exception or rethrow if needed
-//     }
-// }
-
-
-//     vector<int> getTile(double x, double y, double w, double h) {
-//         unordered_map<int, vector<int>> tilehashmap = tiles.getTileForFGDetectionHashMap()["1280x720"];
-//         vector<int> tilesWithFaces;
-
-//         for (int d = 2; d < 17; d++) {
-//             if (x < tilehashmap[d - 2][0] && y < tilehashmap[d - 2][1] &&
-//                 y > (tilehashmap[d - 2][1] - tilehashmap[d - 2][3]) &&
-//                 x > (tilehashmap[d - 2][0] - tilehashmap[d - 2][2]) &&
-//                 tilehashmap[d - 2][4] == 0) {
-//                 tilesWithFaces.push_back(d - 2); // Select the tile which contains the top left corner of the BBox
-//             }
-//             bool b = (tilehashmap[d - 2][1] > y) && ((tilehashmap[d - 2][1] - tilehashmap[d - 2][3]) < (y + h)) && (((d - 5) % 4) != 0);
-//             if ((tilehashmap[d - 2][0] < (x + w)) && (tilehashmap[d - 2][0] > x) && b) {
-//                 tilesWithFaces.push_back((d - 2) + 4);   // Select the tile in the right of current tile if BBox extends into it
-//             }
-//             if ((tilehashmap[d - 2][1] < (y + h)) && (tilehashmap[d - 2][1] > y) && (tilehashmap[d - 2][0] > x) &&
-//                 ((tilehashmap[d - 2][0] - tilehashmap[d - 2][2]) < (x + w)) && (d < 14)) {
-//                 tilesWithFaces.push_back((d - 2) + 4);   // Select the tile at the bottom of current tile if BBox extends into it
-//             }
-//         }
-
-        
-//         return tilesWithFaces;
-//     }
-
-  
-
-// std::unordered_set<int> tilesWithFaces(cv::Mat detections, int screenWidth, int screenHeight) {
-//     std::unordered_set<int> tilesWithFaces;
-//     int numOfFaces = detections.size[2];
-//     for (int face = 0; face < numOfFaces; face++) {
-//         double conf = detections.at<double>(cv::Vec<int, 4>{0, 0, face, 2});
-//         if (conf > this->minConfidence) {
-//             double face_x = detections.at<double>(cv::Vec<int, 4>{0, 0, face, 3}) * screenWidth;
-//             double face_y = detections.at<double>(cv::Vec<int, 4>{0, 0, face, 4}) * screenHeight;
-//             double face_w = detections.at<double>(cv::Vec<int, 4>{0, 0, face, 5}) * screenWidth - face_x;
-//             double face_h = detections.at<double>(cv::Vec<int, 4>{0, 0, face, 6}) * screenHeight - face_y;
-//             std::vector<int> tileVector = this->getTile(face_x, face_y, face_w, face_h);
-//             std::unordered_set<int> tile(tileVector.begin(), tileVector.end());
-
-//         }
-//     }
-    
-//     return tilesWithFaces;
-// }
-
-
-
-//     cv::Mat inferFromImage(cv::Mat image) {
-//     cv::Mat blob = cv::dnn::blobFromImage(image, 1.0, cv::Size(600, 600), cv::Scalar(104.0, 177.0, 123.0));
-//     this->model.setInput(blob);
-//     cv::Mat detections = this->model.forward();
-//     return detections;
-// }
-
-//    cv::Mat captureScreen() {
-//     Display* display = XOpenDisplay(nullptr);
-//     Window root = DefaultRootWindow(display);
-//     XWindowAttributes attributes = {0};
-//     XGetWindowAttributes(display, root, &attributes);
-
-//     int width = attributes.width;
-//     int height = attributes.height;
-
-//     XImage* img = XGetImage(display, root, 0, 0, width, height, AllPlanes, ZPixmap);
-//     cv::Mat mat(height, width, CV_8UC3, img->data);
-
-//     cv::Mat matConverted;
-//     cv::cvtColor(mat, matConverted, cv::COLOR_BGR2RGB);
-
-//     XDestroyImage(img);
-//     XCloseDisplay(display);
-
-//     return matConverted;
-// }
-
-
-//     void infer() {
-//         tilesString.reset();
-//         Mat screenCapture = captureScreen();
-//         Mat faces = inferFromImage(screenCapture);
-//         unordered_set<int> foregroundTiles = tilesWithFaces(faces, screenCapture.cols, screenCapture.rows);
-
-//         if (foregroundTiles.empty()) {
-//             tilesString.setFGTiles("01,02,03,04,05,06,07,08,");
-//             tilesString.setBGTiles("09,10,11,12,13,14,15,");
-//         } else {
-//             unordered_set<int> tilesForBody;
-//             for (int i = 1; i < 16; i++) {
-//                 if (foregroundTiles.count(i) != 0 && tilesForBody.count(i) == 0) {
-//                     tilesString.setFGTiles(to_string(i) + ",");
-//                     tilesString.setFGTiles(to_string(i + 4) + ","); // adding one extra tile fo body +4th tile
-//                     tilesForBody.insert(i + 4);
-//                 } else {
-//                     if (tilesForBody.count(i) == 0) {
-//                         tilesString.setBGTiles(to_string(i) + ",");
-//                     }
-//                 }
-//             }
-//         }
-//     }
-
-//       void run() {
-//         try {
-//             cout<<"I am inside run method of foreground Detection"<<endl;
-//             infer();
-//     }
-//      catch (std::exception& e) {
-//             std::cerr << "Exception in Foreground detection: " << e.what() << std::endl;
-//         }
-//       }
-// };
-
